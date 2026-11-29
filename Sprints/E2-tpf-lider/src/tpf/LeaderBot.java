@@ -18,6 +18,7 @@ import java.nio.file.Files;
 import java.nio.file.Path;
 import java.security.GeneralSecurityException;
 import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
@@ -32,6 +33,14 @@ public class LeaderBot extends ListenerAdapter {
     private final RegistoLog registoLog;
     private final PubSubHub hub;
 
+    // Pessoa C: estado das réplicas e colocação
+    private final ReplicaRegistry replicaRegistry;
+    private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "monitor-replicas");
+        t.setDaemon(true);
+        return t;
+    });
+
     // chunk aberto e selagem
     private Chunk chunkAberto = new Chunk();
     private final ScheduledExecutorService selador = Executors.newSingleThreadScheduledExecutor();
@@ -40,6 +49,16 @@ public class LeaderBot extends ListenerAdapter {
     public LeaderBot(byte[] masterKey, RegistoLog registoLog) throws IOException {
         this.masterKey = masterKey;
         this.registoLog = registoLog;
+        this.replicaRegistry = new ReplicaRegistry(this::eventoEstado);
+        // a cada PERIODO_HB_MS / 2 (1 s) aplica SUSPEITA_MS e MORTA_MS a todas as réplicas
+        long periodoVerificacao = Math.max(1, Wire.PERIODO_HB_MS / 2);
+        monitor.scheduleAtFixedRate(() -> {
+            try {
+                replicaRegistry.atualizarEstados(System.currentTimeMillis());
+            } catch (RuntimeException e) {
+                System.err.println("Erro no monitor de réplicas: " + e.getMessage());
+            }
+        }, periodoVerificacao, periodoVerificacao, TimeUnit.MILLISECONDS);
         this.hub = new PubSubHub(
                 Wire.PORTO,
                 PASTA_LIDER.resolve("replicas.txt"),
@@ -124,10 +143,7 @@ public class LeaderBot extends ListenerAdapter {
         String tipo = partes[0];
 
         switch (tipo) {
-            case "HB" -> {
-                // TODO (Pessoa C): replicaRegistry.onHeartbeat(idAutenticado, mensagem)
-                System.out.println("[HB] de " + idAutenticado + ": " + mensagem);
-            }
+            case "HB" -> onHeartbeat(idAutenticado, mensagem);
             case "INVENTARIO" -> {
                 // TODO (Pessoa C/D): processar inventário reportado pela réplica
                 System.out.println("[INVENTARIO] de " + idAutenticado + ": " + mensagem);
@@ -140,6 +156,79 @@ public class LeaderBot extends ListenerAdapter {
                 System.err.println("[tpf-lider] Mensagem desconhecida de " + idAutenticado + ": " + mensagem);
             }
         }
+    }
+
+    // HB;<id>;<usados>;<quota>  (o <id> tem de ser o da ligação autenticada)
+    private void onHeartbeat(String idAutenticado, String mensagem) {
+        String[] p = mensagem.split(";");
+        if (p.length != 4) {
+            erro("HB mal formado de " + idAutenticado + ": " + mensagem);
+            return;
+        }
+        if (!p[1].equals(idAutenticado)) {
+            erro("HB com id " + p[1] + " na ligação de " + idAutenticado);
+            return;
+        }
+        try {
+            long usados = Long.parseLong(p[2]);
+            long quota = Long.parseLong(p[3]);
+            replicaRegistry.onHeartbeat(idAutenticado, usados, quota, System.currentTimeMillis());
+        } catch (NumberFormatException e) {
+            erro("HB com números inválidos de " + idAutenticado + ": " + mensagem);
+        }
+    }
+
+    // recebe "ESTADO <id> <antigo> -> <novo>" do ReplicaRegistry / HeartbeatMonitor
+    private void eventoEstado(String linha) {
+        System.out.println(linha);
+        try {
+            registoLog.registarEvento(Instant.now().toString(), "ESTADO", linha.substring("ESTADO ".length()));
+        } catch (IOException e) {
+            System.err.println("Erro ao registar evento ESTADO: " + e.getMessage());
+        }
+    }
+
+    private void erro(String motivo) {
+        System.err.println("[ERRO] " + motivo);
+        try {
+            registoLog.registarEvento(Instant.now().toString(), "ERRO", motivo);
+        } catch (IOException e) {
+            System.err.println("Erro ao registar evento ERRO: " + e.getMessage());
+        }
+    }
+
+    // número de chunks do catálogo guardados nesta réplica.
+    // TODO (Pessoa D): devolver catalog.contarChunks(replicaId) quando o Catalog existir
+    private int contarChunks(String replicaId) {
+        return 0;
+    }
+
+    // texto do /estado: uma linha por réplica (estado, usados/quota, chunks)
+    private String textoEstado() {
+        List<ReplicaRegistry.Vista> vistas = replicaRegistry.snapshot();
+        StringBuilder sb = new StringBuilder("**Réplicas** (")
+                .append(replicaRegistry.contarVivas()).append(" vivas de ").append(vistas.size()).append(")\n");
+        if (vistas.isEmpty()) {
+            sb.append("(nenhuma réplica enviou heartbeat)\n");
+        }
+        for (ReplicaRegistry.Vista v : vistas) {
+            double pct = v.quota() > 0 ? 100.0 * v.usados() / v.quota() : 0;
+            sb.append(String.format("`%s` %s | ocupação %s / %s (%.1f%%) | chunks %d%n",
+                    v.id(), v.estado(), bytesLegivel(v.usados()), bytesLegivel(v.quota()), pct,
+                    contarChunks(v.id())));
+        }
+        // TODO (Pessoa D): totais de chunks SELADO, DURAVEL e subreplicados
+        return sb.toString();
+    }
+
+    static String bytesLegivel(long b) {
+        if (b < 1024) return b + " B";
+        if (b < 1024L * 1024) return String.format("%.1f KiB", b / 1024.0);
+        return String.format("%.2f MiB", b / (1024.0 * 1024));
+    }
+
+    public ReplicaRegistry getReplicaRegistry() {
+        return replicaRegistry;
     }
 
     /**
@@ -222,7 +311,7 @@ public class LeaderBot extends ListenerAdapter {
         }
 
         if (event.getName().equals("estado")) {
-            event.reply("Comando recebido: Mostrar estado (Ainda não implementado)").queue();
+            event.reply(textoEstado()).queue();
         }
 
         else if (event.getName().equals("config")) {
@@ -273,7 +362,7 @@ public class LeaderBot extends ListenerAdapter {
             try {
                 boolean removida = hub.removerReplica(id);
                 if (removida) {
-                    // TODO (Pessoa C): remover/excluir réplica do ReplicaRegistry
+                    replicaRegistry.remover(id);          // deixa de ser candidata no Placement
                     event.reply("Réplica `" + id + "` removida de replicas.txt e desligada.").queue();
                 } else {
                     event.reply("Réplica `" + id + "` não encontrada em replicas.txt.")
