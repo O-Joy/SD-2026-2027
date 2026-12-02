@@ -32,6 +32,8 @@ public class LeaderBot extends ListenerAdapter {
     private final byte[] masterKey;
     private final RegistoLog registoLog;
     private final PubSubHub hub;
+    private final Catalog catalog;
+    private final EscritaReplicada escrita;
 
     // Pessoa C: estado das réplicas e colocação
     private final ReplicaRegistry replicaRegistry;
@@ -66,6 +68,8 @@ public class LeaderBot extends ListenerAdapter {
                 this::onMensagemLider
         );
         this.hub.start();
+        this.catalog = new Catalog(PASTA_LIDER.resolve("catalogo.txt"));
+        this.escrita = new EscritaReplicada(catalog, replicaRegistry, hub, registoLog);
     }
 
     public static void main(String[] args) {
@@ -148,10 +152,7 @@ public class LeaderBot extends ListenerAdapter {
                 // TODO (Pessoa C/D): processar inventário reportado pela réplica
                 System.out.println("[INVENTARIO] de " + idAutenticado + ": " + mensagem);
             }
-            case "ACK" -> {
-                // TODO (Pessoa D): validar ACK com idAutenticado e atualizar Catalog
-                System.out.println("[ACK] de " + idAutenticado + ": " + mensagem);
-            }
+            case "ACK" -> escrita.onAck(idAutenticado, mensagem);
             default -> {
                 System.err.println("[tpf-lider] Mensagem desconhecida de " + idAutenticado + ": " + mensagem);
             }
@@ -197,10 +198,8 @@ public class LeaderBot extends ListenerAdapter {
         }
     }
 
-    // número de chunks do catálogo guardados nesta réplica.
-    // TODO (Pessoa D): devolver catalog.contarChunks(replicaId) quando o Catalog existir
     private int contarChunks(String replicaId) {
-        return 0;
+        return catalog.contarChunks(replicaId);
     }
 
     // texto do /estado: uma linha por réplica (estado, usados/quota, chunks)
@@ -217,7 +216,11 @@ public class LeaderBot extends ListenerAdapter {
                     v.id(), v.estado(), bytesLegivel(v.usados()), bytesLegivel(v.quota()), pct,
                     contarChunks(v.id())));
         }
-        // TODO (Pessoa D): totais de chunks SELADO, DURAVEL e subreplicados
+        sb.append("\n**Chunks**: ")
+                .append(catalog.contarEstado(Catalog.Estado.SELADO)).append(" SELADO | ")
+                .append(catalog.contarEstado(Catalog.Estado.DURAVEL)).append(" DURAVEL | ")
+                .append(catalog.contarSubreplicados()).append(" subreplicados (menos de ")
+                .append(Wire.R).append(" cópias)\n");
         return sb.toString();
     }
 
@@ -283,7 +286,8 @@ public class LeaderBot extends ListenerAdapter {
             System.out.println("Chunk selado: " + s.chunkId() + " LSN " + chunk.lsnDe() + "-" + chunk.lsnAte()
                     + ", " + chunk.getRegistos().size() + " registos, " + dados.length + " bytes");
 
-            // TODO (Pessoa D): adicionar ao Catalog, chamar reserveAndChoose e publicar STORE via hub.publish(...)
+            //catálogo (SELADO) + escolher e reservar R réplicas + publicar STORE
+            escrita.enviar(s, chunk.lsnDe(), chunk.lsnAte());
         } catch (IOException | GeneralSecurityException e) {
             System.err.println("Erro ao selar o chunk LSN " + chunk.lsnDe() + "-" + chunk.lsnAte()
                     + ": " + e.getMessage());

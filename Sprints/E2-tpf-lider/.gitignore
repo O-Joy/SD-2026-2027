@@ -3,3 +3,7 @@
 **/registos.log
 **/eventos-lider.txt
 **/selados/
+**/catalogo.txt
+**/replicas.txt
+out/
+bin/
