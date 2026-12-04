@@ -45,6 +45,9 @@ import java.util.stream.Stream;
  *   publica.x509         chave pública Ed25519 (X.509), só o dono lê
  *   registada            marca: o 1.º registo já foi aceite (as ligações seguintes enviam só OLA;<id>)
  *   <chunkId>.bin/.hdr   chunks recebidos por STORE
+ *   manifesto.bin        (sprint 4) último MANIFESTO recebido do líder, guardado tal como chegou
+ *                        (a mensagem inteira, em texto), só se a versão for superior à guardada.
+ *                        Não é um chunk: não conta nos usados nem no INVENTARIO.
  * Eventos: eventos-<id>.txt (instante;EVENTO;detalhe), ao lado da pasta dados-<id>/.
  *
  * Concorrência: tudo o que mexe no estado (ligação, usados, ficheiros) corre numa única thread,
@@ -65,6 +68,7 @@ public final class ReplicaService {
     private final Path pasta;                // dados-<id>/
     private final Path eventos;              // eventos-<id>.txt
     private final Path marcaRegistada;       // dados-<id>/registada
+    private final Path manifestoPath;        // dados-<id>/manifesto.bin
     private final PrivateKey privada;
     private final String publicaB64;
 
@@ -77,7 +81,8 @@ public final class ReplicaService {
     private long instanteProva = -1;         // quando foi enviada a PROVA nesta ligação (-1: ainda não)
     private boolean ligacaoConfirmada;       // a ligação sobreviveu à autenticação
     private long backoffMs = Wire.BACKOFF_MIN_MS;
-    private long usados;                     // soma dos .bin da pasta
+    private long usados;                     // soma dos .bin dos chunks da pasta
+    private long versaoManifesto;            // versão do manifesto guardado (0: nenhum); vai no HB
 
     public static void main(String[] args) throws Exception {
         if (args.length < 3 || args.length > 4) {
@@ -102,12 +107,14 @@ public final class ReplicaService {
         this.pasta = Path.of("dados-" + id);
         this.eventos = Path.of("eventos-" + id + ".txt");
         this.marcaRegistada = pasta.resolve("registada");
+        this.manifestoPath = pasta.resolve("manifesto.bin");
 
         Files.createDirectories(pasta);
         KeyPair par = carregarOuGerarChaves();
         this.privada = par.getPrivate();
         this.publicaB64 = Base64.getEncoder().encodeToString(par.getPublic().getEncoded());
         this.usados = calcularUsados();
+        this.versaoManifesto = lerVersaoManifesto();
     }
 
     private void iniciar() {
@@ -158,7 +165,7 @@ public final class ReplicaService {
         }
     }
 
-    // soma o tamanho de todos os .bin da pasta
+    // soma o tamanho de todos os .bin de chunks da pasta
     private long calcularUsados() throws IOException {
         long total = 0;
         for (Path bin : listarBins()) {
@@ -167,9 +174,28 @@ public final class ReplicaService {
         return total;
     }
 
+    // só os <chunkId>.bin: o manifesto.bin (sprint 4) não é um chunk
     private List<Path> listarBins() throws IOException {
         try (Stream<Path> s = Files.list(pasta)) {
-            return s.filter(p -> p.getFileName().toString().endsWith(".bin")).sorted().toList();
+            return s.filter(p -> {
+                String nome = p.getFileName().toString();
+                return nome.endsWith(".bin")
+                        && CHUNK_ID_VALIDO.matcher(nome.substring(0, nome.length() - 4)).matches();
+            }).sorted().toList();
+        }
+    }
+
+    // versão do manifesto guardado em manifesto.bin, ou 0 se não houver (ou se estiver ilegível)
+    private long lerVersaoManifesto() {
+        if (!Files.exists(manifestoPath)) {
+            return 0;
+        }
+        try {
+            String texto = Files.readString(manifestoPath, StandardCharsets.UTF_8);
+            return Wire.Manifesto.decode(texto).versao();
+        } catch (IOException | IllegalArgumentException e) {
+            System.err.println("manifesto.bin ilegível, ignorado: " + e.getMessage());
+            return 0;
         }
     }
 
@@ -229,10 +255,22 @@ public final class ReplicaService {
         }
         if (msg.startsWith("DESAFIO;")) {
             tratarDesafio(msg.substring("DESAFIO;".length()).trim());
-        } else if (msg.startsWith("STORE;")) {
-            tratarStore(msg);
-        } else {
-            evento("ERRO", "mensagem desconhecida: " + resumo(msg));
+            return;
+        }
+        try {
+            switch (Wire.tipo(msg)) {
+                case "STORE"       -> tratarStore(msg);
+                // sprint 4
+                case "FETCH"       -> tratarFetch(Wire.Fetch.decode(msg));
+                case "DELETE"      -> tratarDelete(Wire.Delete.decode(msg));
+                case "POSSE?"      -> tratarPosse(Wire.PedidoPosse.decode(msg));
+                case "MANIFESTO"   -> tratarManifesto(msg, Wire.Manifesto.decode(msg));
+                case "MANIFESTO?"  -> tratarPedidoManifesto(Wire.PedidoManifesto.decode(msg));
+                case "INVENTARIO?" -> enviarInventario(Wire.PedidoInventario.decode(msg).pedido());
+                default            -> evento("ERRO", "mensagem desconhecida: " + resumo(msg));
+            }
+        } catch (IllegalArgumentException e) {           // decode falhou: campos, números ou Base64
+            evento("ERRO", "mensagem mal formada: " + e.getMessage());
         }
     }
 
@@ -263,7 +301,8 @@ public final class ReplicaService {
         if (ws == null || instanteProva < 0) {
             return;                                     // desligada ou ainda não autenticada
         }
-        enviar("PUB;" + Wire.TOPICO_LIDER + ";HB;" + id + ";" + usados + ";" + quota);
+        // sprint 4: o 5.º campo é a versão do manifesto guardado (0 se não houver)
+        enviar("PUB;" + Wire.TOPICO_LIDER + ";" + new Wire.Hb(id, usados, quota, versaoManifesto).encode());
 
         // Se a PROVA fosse recusada, o hub fechava a ligação logo a seguir. Se a ligação continua
         // aberta pelo menos 1 s depois da PROVA, considera-se bem-sucedida: o backoff volta ao mínimo
@@ -281,12 +320,17 @@ public final class ReplicaService {
         }
     }
 
+    // INVENTARIO;<replica>;<pedido>;<n>;<chunkIds>. Sem pedido (depois de cada ligação) vai "-".
     private void enviarInventario() {
+        enviarInventario(Wire.PEDIDO_ESPONTANEO);
+    }
+
+    private void enviarInventario(String pedido) {
         try {
-            String ids = listarBins().stream()
+            List<String> ids = listarBins().stream()
                     .map(p -> p.getFileName().toString().replace(".bin", ""))
-                    .collect(Collectors.joining(","));
-            enviar("PUB;" + Wire.TOPICO_LIDER + ";INVENTARIO;" + id + ";" + ids);
+                    .toList();
+            enviar("PUB;" + Wire.TOPICO_LIDER + ";" + new Wire.Inventario(id, pedido, ids).encode());
         } catch (IOException e) {
             evento("ERRO", "inventário: " + e.getMessage());
         }
@@ -343,6 +387,14 @@ public final class ReplicaService {
                 return;
             }
 
+            // Falha 3 (ensaio): envia o ACK ANTES de gravar e termina logo a seguir, como se a máquina
+            // fosse abaixo. O líder conta uma cópia que não existe no disco desta réplica.
+            if (Wire.FALHA3_ACK_ANTES) {
+                enviar("PUB;" + Wire.TOPICO_LIDER + ";ACK;" + id + ";" + chunkId + ";" + sha);
+                evento("ERRO", "FALHA3: ACK de " + chunkId + " enviado antes de gravar; a terminar");
+                Runtime.getRuntime().halt(1);
+            }
+
             // gravar .hdr e depois .bin (temporário + fsync + ATOMIC_MOVE); só depois o ACK
             boolean substitui = Files.exists(binPath);
             long antigo = substitui ? Files.size(binPath) : 0;
@@ -353,6 +405,123 @@ public final class ReplicaService {
             enviarAck(chunkId);
         } catch (IOException | GeneralSecurityException e) {
             evento("ERRO", "STORE " + chunkId + " falhou: " + e.getMessage());
+        }
+    }
+
+    // =====================================================================
+    // Sprint 4: FETCH, DELETE, POSSE?, MANIFESTO, MANIFESTO?
+    // =====================================================================
+
+    // FETCH;<pedido>;<chunkId> -> DATA com o .hdr e o .bin tal como estão no disco.
+    // Se o chunk não existir, não responde. Não verifica o conteúdo: quem verifica é o líder.
+    private void tratarFetch(Wire.Fetch f) {
+        if (!CHUNK_ID_VALIDO.matcher(f.chunkId()).matches()) {
+            evento("ERRO", "FETCH com chunkId inválido: " + resumo(f.chunkId()));
+            return;
+        }
+        Path binPath = pasta.resolve(f.chunkId() + ".bin");
+        Path hdrPath = pasta.resolve(f.chunkId() + ".hdr");
+        if (!Files.exists(binPath) || !Files.exists(hdrPath)) {
+            System.out.println("FETCH " + f.chunkId() + ": não existe, sem resposta");
+            return;
+        }
+        try {
+            String[] h = Files.readString(hdrPath, StandardCharsets.UTF_8).trim().split(";");
+            if (h.length != 3) {
+                evento("ERRO", "FETCH " + f.chunkId() + ": .hdr mal formado");
+                return;
+            }
+            Wire.Data d = new Wire.Data(id, f.pedido(), f.chunkId(), Integer.parseInt(h[0]),
+                    Base64.getDecoder().decode(h[1]), Base64.getDecoder().decode(h[2]),
+                    Files.readAllBytes(binPath));
+            enviar("PUB;" + Wire.TOPICO_LIDER + ";" + d.encode());
+        } catch (IOException | IllegalArgumentException e) {
+            evento("ERRO", "FETCH " + f.chunkId() + " falhou: " + e.getMessage());
+        }
+    }
+
+    // DELETE;<chunkId> -> apaga .bin e .hdr, atualiza os usados e regista REMOVIDO
+    private void tratarDelete(Wire.Delete d) {
+        if (!CHUNK_ID_VALIDO.matcher(d.chunkId()).matches()) {
+            evento("ERRO", "DELETE com chunkId inválido: " + resumo(d.chunkId()));
+            return;
+        }
+        Path binPath = pasta.resolve(d.chunkId() + ".bin");
+        Path hdrPath = pasta.resolve(d.chunkId() + ".hdr");
+        try {
+            long tamanho = Files.exists(binPath) ? Files.size(binPath) : 0;
+            boolean apagou = Files.deleteIfExists(binPath);
+            Files.deleteIfExists(hdrPath);
+            if (apagou) {
+                usados -= tamanho;
+                evento("REMOVIDO", d.chunkId() + " " + tamanho + " bytes (usados=" + usados + ")");
+            } else {
+                System.out.println("DELETE " + d.chunkId() + ": já não existia");
+            }
+        } catch (IOException e) {
+            evento("ERRO", "DELETE " + d.chunkId() + " falhou: " + e.getMessage());
+        }
+    }
+
+    // POSSE?;<pedido>;<chunkId>;<inicio>;<comprimento>;<nonce> -> POSSE com SHA-256(nonce || bytes),
+    // em que bytes são <comprimento> bytes do .bin a partir de <inicio>. Sem o chunk, não responde.
+    private void tratarPosse(Wire.PedidoPosse p) {
+        if (!CHUNK_ID_VALIDO.matcher(p.chunkId()).matches() || p.inicio() < 0 || p.comprimento() < 0) {
+            evento("ERRO", "POSSE? inválido: " + resumo(p.chunkId()));
+            return;
+        }
+        Path binPath = pasta.resolve(p.chunkId() + ".bin");
+        if (!Files.exists(binPath)) {
+            System.out.println("POSSE? " + p.chunkId() + ": não existe, sem resposta");
+            return;
+        }
+        try (FileChannel ch = FileChannel.open(binPath, StandardOpenOption.READ)) {
+            ByteBuffer buf = ByteBuffer.allocate(p.comprimento());
+            long pos = p.inicio();
+            while (buf.hasRemaining()) {
+                int n = ch.read(buf, pos);
+                if (n < 0) {
+                    break;                             // fim do ficheiro: usa só os bytes que existem
+                }
+                pos += n;
+            }
+            MessageDigest md = MessageDigest.getInstance("SHA-256");
+            md.update(p.nonce());
+            md.update(buf.array(), 0, buf.position());
+            String resposta = HexFormat.of().formatHex(md.digest());
+            enviar("PUB;" + Wire.TOPICO_LIDER + ";" + new Wire.Posse(id, p.pedido(), resposta).encode());
+        } catch (IOException | GeneralSecurityException e) {
+            evento("ERRO", "POSSE? " + p.chunkId() + " falhou: " + e.getMessage());
+        }
+    }
+
+    // MANIFESTO vindo do líder: guarda em manifesto.bin só se a versão for superior à guardada
+    // (escrita atómica). A réplica não decifra nem verifica o manifesto.
+    private void tratarManifesto(String msg, Wire.Manifesto m) {
+        if (m.versao() <= versaoManifesto) {
+            System.out.println("MANIFESTO v" + m.versao() + " ignorado (guardada v" + versaoManifesto + ")");
+            return;
+        }
+        try {
+            gravarAtomico(manifestoPath, m.encode().getBytes(StandardCharsets.UTF_8));
+            versaoManifesto = m.versao();
+            System.out.println("MANIFESTO v" + m.versao() + " guardado");
+        } catch (IOException e) {
+            evento("ERRO", "MANIFESTO v" + m.versao() + " não gravado: " + e.getMessage());
+        }
+    }
+
+    // MANIFESTO?;<pedido> -> responde com o manifesto guardado, tal como foi recebido. Sem manifesto, não responde.
+    private void tratarPedidoManifesto(Wire.PedidoManifesto p) {
+        if (!Files.exists(manifestoPath)) {
+            System.out.println("MANIFESTO? " + p.pedido() + ": sem manifesto guardado");
+            return;
+        }
+        try {
+            String texto = Files.readString(manifestoPath, StandardCharsets.UTF_8).trim();
+            enviar("PUB;" + Wire.TOPICO_LIDER + ";" + texto);
+        } catch (IOException e) {
+            evento("ERRO", "MANIFESTO? falhou: " + e.getMessage());
         }
     }
 

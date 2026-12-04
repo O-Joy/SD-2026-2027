@@ -153,30 +153,41 @@ public class LeaderBot extends ListenerAdapter {
                 System.out.println("[INVENTARIO] de " + idAutenticado + ": " + mensagem);
             }
             case "ACK" -> escrita.onAck(idAutenticado, mensagem);
+            // Sprint 4 (pessoa A): as mensagens chegam aqui já descodificáveis com Wire.*.decode.
+            // O tratamento é das pessoas B (MANIFESTO, INVENTARIO), C (DATA, POSSE) e D (recuperação total).
+            case "DATA", "MANIFESTO", "POSSE" -> {
+                System.out.println("[" + tipo + "] de " + idAutenticado + ": "
+                        + (mensagem.length() > 120 ? mensagem.substring(0, 120) + "..." : mensagem));
+            }
             default -> {
                 System.err.println("[tpf-lider] Mensagem desconhecida de " + idAutenticado + ": " + mensagem);
             }
         }
     }
 
-    // HB;<id>;<usados>;<quota>  (o <id> tem de ser o da ligação autenticada)
+    // HB;<id>;<usados>;<quota>;<versaoManifesto>  (o <id> tem de ser o da ligação autenticada)
+    // Sprint 4: a versão do manifesto guardado na réplica vem no 5.º campo (Wire.Hb aceita também 4).
     private void onHeartbeat(String idAutenticado, String mensagem) {
-        String[] p = mensagem.split(";");
-        if (p.length != 4) {
+        Wire.Hb hb;
+        try {
+            hb = Wire.Hb.decode(mensagem);
+        } catch (IllegalArgumentException e) {
             erro("HB mal formado de " + idAutenticado + ": " + mensagem);
             return;
         }
-        if (!p[1].equals(idAutenticado)) {
-            erro("HB com id " + p[1] + " na ligação de " + idAutenticado);
+        if (!hb.replica().equals(idAutenticado)) {
+            erro("HB com id " + hb.replica() + " na ligação de " + idAutenticado);
             return;
         }
-        try {
-            long usados = Long.parseLong(p[2]);
-            long quota = Long.parseLong(p[3]);
-            replicaRegistry.onHeartbeat(idAutenticado, usados, quota, System.currentTimeMillis());
-        } catch (NumberFormatException e) {
-            erro("HB com números inválidos de " + idAutenticado + ": " + mensagem);
-        }
+        versoesManifesto.put(idAutenticado, hb.versaoManifesto());
+        replicaRegistry.onHeartbeat(idAutenticado, hb.usados(), hb.quota(), System.currentTimeMillis());
+    }
+
+    // versão do manifesto que cada réplica anunciou no último HB (para o /estado e a pessoa B)
+    private final java.util.Map<String, Long> versoesManifesto = new java.util.concurrent.ConcurrentHashMap<>();
+
+    public java.util.Map<String, Long> getVersoesManifesto() {
+        return java.util.Collections.unmodifiableMap(versoesManifesto);
     }
 
     // recebe "ESTADO <id> <antigo> -> <novo>" do ReplicaRegistry / HeartbeatMonitor
@@ -449,4 +460,4 @@ public class LeaderBot extends ListenerAdapter {
         }
         return isAdmin;
     }
-}
+}
