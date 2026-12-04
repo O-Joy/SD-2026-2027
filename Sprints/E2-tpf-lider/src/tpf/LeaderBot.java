@@ -16,13 +16,13 @@ import net.dv8tion.jda.api.requests.GatewayIntent;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.security.GeneralSecurityException;
+import java.time.Instant;
+import java.util.List;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.ScheduledFuture;
 import java.util.concurrent.TimeUnit;
-
-import java.security.GeneralSecurityException;
-import java.time.Instant;
 
 public class LeaderBot extends ListenerAdapter {
 
@@ -31,15 +31,45 @@ public class LeaderBot extends ListenerAdapter {
 
     private final byte[] masterKey;
     private final RegistoLog registoLog;
+    private final PubSubHub hub;
+    private final Catalog catalog;
+    private final EscritaReplicada escrita;
+
+    // Pessoa C: estado das réplicas e colocação
+    private final ReplicaRegistry replicaRegistry;
+    private final ScheduledExecutorService monitor = Executors.newSingleThreadScheduledExecutor(r -> {
+        Thread t = new Thread(r, "monitor-replicas");
+        t.setDaemon(true);
+        return t;
+    });
 
     // chunk aberto e selagem
     private Chunk chunkAberto = new Chunk();
     private final ScheduledExecutorService selador = Executors.newSingleThreadScheduledExecutor();
     private ScheduledFuture<?> selagemAgendada;          // selagem por tempo do chunk aberto
 
-    public LeaderBot(byte[] masterKey, RegistoLog registoLog) {
+    public LeaderBot(byte[] masterKey, RegistoLog registoLog) throws IOException {
         this.masterKey = masterKey;
         this.registoLog = registoLog;
+        this.replicaRegistry = new ReplicaRegistry(this::eventoEstado);
+        // a cada PERIODO_HB_MS / 2 (1 s) aplica SUSPEITA_MS e MORTA_MS a todas as réplicas
+        long periodoVerificacao = Math.max(1, Wire.PERIODO_HB_MS / 2);
+        monitor.scheduleAtFixedRate(() -> {
+            try {
+                replicaRegistry.atualizarEstados(System.currentTimeMillis());
+            } catch (RuntimeException e) {
+                System.err.println("Erro no monitor de réplicas: " + e.getMessage());
+            }
+        }, periodoVerificacao, periodoVerificacao, TimeUnit.MILLISECONDS);
+        this.hub = new PubSubHub(
+                Wire.PORTO,
+                PASTA_LIDER.resolve("replicas.txt"),
+                registoLog,
+                this::onMensagemLider
+        );
+        this.hub.start();
+        this.catalog = new Catalog(PASTA_LIDER.resolve("catalogo.txt"));
+        this.escrita = new EscritaReplicada(catalog, replicaRegistry, hub, registoLog);
     }
 
     public static void main(String[] args) {
@@ -109,6 +139,102 @@ public class LeaderBot extends ListenerAdapter {
     }
 
     /**
+     * Mensagens recebidas pelas réplicas no tópico tpf-lider (em processo),
+     * já acompanhadas pelo id autenticado da ligação WebSocket.
+     */
+    private void onMensagemLider(String idAutenticado, String mensagem) {
+        String[] partes = mensagem.split(";", 2);
+        String tipo = partes[0];
+
+        switch (tipo) {
+            case "HB" -> onHeartbeat(idAutenticado, mensagem);
+            case "INVENTARIO" -> {
+                // TODO (Pessoa C/D): processar inventário reportado pela réplica
+                System.out.println("[INVENTARIO] de " + idAutenticado + ": " + mensagem);
+            }
+            case "ACK" -> escrita.onAck(idAutenticado, mensagem);
+            default -> {
+                System.err.println("[tpf-lider] Mensagem desconhecida de " + idAutenticado + ": " + mensagem);
+            }
+        }
+    }
+
+    // HB;<id>;<usados>;<quota>  (o <id> tem de ser o da ligação autenticada)
+    private void onHeartbeat(String idAutenticado, String mensagem) {
+        String[] p = mensagem.split(";");
+        if (p.length != 4) {
+            erro("HB mal formado de " + idAutenticado + ": " + mensagem);
+            return;
+        }
+        if (!p[1].equals(idAutenticado)) {
+            erro("HB com id " + p[1] + " na ligação de " + idAutenticado);
+            return;
+        }
+        try {
+            long usados = Long.parseLong(p[2]);
+            long quota = Long.parseLong(p[3]);
+            replicaRegistry.onHeartbeat(idAutenticado, usados, quota, System.currentTimeMillis());
+        } catch (NumberFormatException e) {
+            erro("HB com números inválidos de " + idAutenticado + ": " + mensagem);
+        }
+    }
+
+    // recebe "ESTADO <id> <antigo> -> <novo>" do ReplicaRegistry / HeartbeatMonitor
+    private void eventoEstado(String linha) {
+        System.out.println(linha);
+        try {
+            registoLog.registarEvento(Instant.now().toString(), "ESTADO", linha.substring("ESTADO ".length()));
+        } catch (IOException e) {
+            System.err.println("Erro ao registar evento ESTADO: " + e.getMessage());
+        }
+    }
+
+    private void erro(String motivo) {
+        System.err.println("[ERRO] " + motivo);
+        try {
+            registoLog.registarEvento(Instant.now().toString(), "ERRO", motivo);
+        } catch (IOException e) {
+            System.err.println("Erro ao registar evento ERRO: " + e.getMessage());
+        }
+    }
+
+    private int contarChunks(String replicaId) {
+        return catalog.contarChunks(replicaId);
+    }
+
+    // texto do /estado: uma linha por réplica (estado, usados/quota, chunks)
+    private String textoEstado() {
+        List<ReplicaRegistry.Vista> vistas = replicaRegistry.snapshot();
+        StringBuilder sb = new StringBuilder("**Réplicas** (")
+                .append(replicaRegistry.contarVivas()).append(" vivas de ").append(vistas.size()).append(")\n");
+        if (vistas.isEmpty()) {
+            sb.append("(nenhuma réplica enviou heartbeat)\n");
+        }
+        for (ReplicaRegistry.Vista v : vistas) {
+            double pct = v.quota() > 0 ? 100.0 * v.usados() / v.quota() : 0;
+            sb.append(String.format("`%s` %s | ocupação %s / %s (%.1f%%) | chunks %d%n",
+                    v.id(), v.estado(), bytesLegivel(v.usados()), bytesLegivel(v.quota()), pct,
+                    contarChunks(v.id())));
+        }
+        sb.append("\n**Chunks**: ")
+                .append(catalog.contarEstado(Catalog.Estado.SELADO)).append(" SELADO | ")
+                .append(catalog.contarEstado(Catalog.Estado.DURAVEL)).append(" DURAVEL | ")
+                .append(catalog.contarSubreplicados()).append(" subreplicados (menos de ")
+                .append(Wire.R).append(" cópias)\n");
+        return sb.toString();
+    }
+
+    static String bytesLegivel(long b) {
+        if (b < 1024) return b + " B";
+        if (b < 1024L * 1024) return String.format("%.1f KiB", b / 1024.0);
+        return String.format("%.2f MiB", b / (1024.0 * 1024));
+    }
+
+    public ReplicaRegistry getReplicaRegistry() {
+        return replicaRegistry;
+    }
+
+    /**
      * Ponto único de entrada para registos (/registar, #arquivo e /rajada).
      */
     public synchronized Registo registar(String autor, String canal, String texto) throws IOException {
@@ -159,6 +285,9 @@ public class LeaderBot extends ListenerAdapter {
                             + " bytes=" + dados.length + " cifrado=" + s.ciphertext().length);
             System.out.println("Chunk selado: " + s.chunkId() + " LSN " + chunk.lsnDe() + "-" + chunk.lsnAte()
                     + ", " + chunk.getRegistos().size() + " registos, " + dados.length + " bytes");
+
+            //catálogo (SELADO) + escolher e reservar R réplicas + publicar STORE
+            escrita.enviar(s, chunk.lsnDe(), chunk.lsnAte());
         } catch (IOException | GeneralSecurityException e) {
             System.err.println("Erro ao selar o chunk LSN " + chunk.lsnDe() + "-" + chunk.lsnAte()
                     + ": " + e.getMessage());
@@ -173,6 +302,10 @@ public class LeaderBot extends ListenerAdapter {
         return registoLog;
     }
 
+    public PubSubHub getHub() {
+        return hub;
+    }
+
     @Override
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
 
@@ -182,7 +315,7 @@ public class LeaderBot extends ListenerAdapter {
         }
 
         if (event.getName().equals("estado")) {
-            event.reply("Comando recebido: Mostrar estado (Ainda não implementado)").queue();
+            event.reply(textoEstado()).queue();
         }
 
         else if (event.getName().equals("config")) {
@@ -220,14 +353,30 @@ public class LeaderBot extends ListenerAdapter {
 
         else if (event.getName().equals("replica-token")) {
             if (!temAdmin(event)) return;
-            event.reply("Comando recebido: Gerar token de réplica (Ainda não implementado)")
-                    .setEphemeral(true).queue();
+            String token = hub.gerarToken();
+            long minutos = Wire.TOKEN_VALIDADE_MS / 60000L;
+            event.reply("Token de registo (uso único, válido por " + minutos + " min):\n`" + token + "`")
+                    .setEphemeral(true)
+                    .queue();
         }
 
         else if (event.getName().equals("replica-remover")) {
             if (!temAdmin(event)) return;
-            String id = event.getOption("id").getAsString();
-            event.reply("Comando recebido: Remover a réplica " + id + " (Ainda não implementado)").queue();
+            String id = event.getOption("id").getAsString().trim();
+            try {
+                boolean removida = hub.removerReplica(id);
+                if (removida) {
+                    replicaRegistry.remover(id);          // deixa de ser candidata no Placement
+                    event.reply("Réplica `" + id + "` removida de replicas.txt e desligada.").queue();
+                } else {
+                    event.reply("Réplica `" + id + "` não encontrada em replicas.txt.")
+                            .setEphemeral(true)
+                            .queue();
+                }
+            } catch (IOException e) {
+                System.err.println("Erro ao remover réplica " + id + ": " + e.getMessage());
+                event.reply("Erro interno ao atualizar replicas.txt.").setEphemeral(true).queue();
+            }
         }
 
         else if (event.getName().equals("rajada")) {
