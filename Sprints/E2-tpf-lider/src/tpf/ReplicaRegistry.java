@@ -84,8 +84,10 @@ public class ReplicaRegistry {
 
         List<String> escolhidas = Placement.choose(chunkId, tamanho, count, candidatos, exclude);
 
-        for (String id : escolhidas) {
-            replicas.get(id).reservados += tamanho;
+        if (!Wire.FALHA1_SEM_RESERVA) {                   // Falha 1: escolhe mas não reserva
+            for (String id : escolhidas) {
+                replicas.get(id).reservados += tamanho;
+            }
         }
         return escolhidas;
     }

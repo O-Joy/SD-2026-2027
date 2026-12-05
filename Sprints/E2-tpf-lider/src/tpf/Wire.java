@@ -21,7 +21,7 @@ public final class Wire {
     public static final long MORTA_MS          = Long.getLong("tpf.mortaMs", 10000L);
     public static final long TOKEN_VALIDADE_MS = Long.getLong("tpf.tokenValidadeMs", 600000L);
 
-    public static final int R                  = Integer.getInteger("tpf.r", 3);
+    public static volatile int R               = Integer.getInteger("tpf.r", 3);
     public static final int W_MIN              = Integer.getInteger("tpf.wMin", 2);
     public static final long ACK_TIMEOUT_MS    = Long.getLong("tpf.ackTimeoutMs", 4000L);
     public static final int MAX_RONDAS         = Integer.getInteger("tpf.maxRondas", 3);
@@ -48,6 +48,9 @@ public final class Wire {
     public static final boolean FALHA2_CHUNKID_CLARO = Boolean.getBoolean("tpf.falha2");
     // Falha 6: nonce fixo a zero em todos os chunks       (-Dtpf.falha6=true)
     public static final boolean FALHA6_NONCE_ZERO    = Boolean.getBoolean("tpf.falha6");
+
+    // Falha 1: reserva de espaço desativada (-Dtpf.falha1=true)
+    public static final boolean FALHA1_SEM_RESERVA   = Boolean.getBoolean("tpf.falha1");
 
     private Wire() {}
 

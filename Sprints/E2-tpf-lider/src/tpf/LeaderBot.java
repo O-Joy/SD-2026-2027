@@ -34,6 +34,7 @@ public class LeaderBot extends ListenerAdapter {
     private final PubSubHub hub;
     private final Catalog catalog;
     private final EscritaReplicada escrita;
+    private final Reconciler reconciler;
 
     // Pessoa C: estado das réplicas e colocação
     private final ReplicaRegistry replicaRegistry;
@@ -70,6 +71,9 @@ public class LeaderBot extends ListenerAdapter {
         this.hub.start();
         this.catalog = new Catalog(PASTA_LIDER.resolve("catalogo.txt"));
         this.escrita = new EscritaReplicada(catalog, replicaRegistry, hub, registoLog);
+        this.reconciler = new Reconciler(catalog, replicaRegistry, hub, registoLog, masterKey,
+                PASTA_LIDER.resolve("manifesto-versao.txt"), this::getVersoesManifesto);
+        this.reconciler.iniciar();
     }
 
     public static void main(String[] args) {
@@ -149,8 +153,12 @@ public class LeaderBot extends ListenerAdapter {
         switch (tipo) {
             case "HB" -> onHeartbeat(idAutenticado, mensagem);
             case "INVENTARIO" -> {
-                // TODO (Pessoa C/D): processar inventário reportado pela réplica
-                System.out.println("[INVENTARIO] de " + idAutenticado + ": " + mensagem);
+                try {
+                    Wire.Inventario inv = Wire.Inventario.decode(mensagem);   // o hub já verificou o <replica>
+                    reconciler.onInventario(idAutenticado, inv.chunkIds());
+                } catch (IllegalArgumentException e) {
+                    erro("INVENTARIO mal formado de " + idAutenticado + ": " + e.getMessage());
+                }
             }
             case "ACK" -> escrita.onAck(idAutenticado, mensagem);
             // Sprint 4 (pessoa A): as mensagens chegam aqui já descodificáveis com Wire.*.decode.
@@ -317,6 +325,10 @@ public class LeaderBot extends ListenerAdapter {
         return hub;
     }
 
+    public Reconciler getReconciler() {
+        return reconciler;
+    }
+
     @Override
     public void onSlashCommandInteraction(SlashCommandInteractionEvent event) {
 
@@ -332,7 +344,15 @@ public class LeaderBot extends ListenerAdapter {
         else if (event.getName().equals("config")) {
             if (!temAdmin(event)) return;
             int n = event.getOption("n").getAsInt();
-            event.reply("Comando recebido: Fator de replicação R = " + n + " (Ainda não implementado)").queue();
+            int antigo = Wire.R;
+            Wire.R = n;                                    // volatile: as outras threads veem logo o valor novo
+            try {
+                registoLog.registarEvento(Instant.now().toString(), "CONFIG", "r;" + antigo + ";" + n);
+            } catch (IOException e) {
+                System.err.println("Erro ao registar evento CONFIG: " + e.getMessage());
+            }
+            event.reply("Fator de replicação R alterado de " + antigo + " para " + n
+                    + ". O reconciliador vai repor ou remover cópias até cada chunk ter " + n + ".").queue();
         }
 
         // /registar <texto> — grava com fsync ANTES de responder
@@ -460,4 +480,4 @@ public class LeaderBot extends ListenerAdapter {
         }
         return isAdmin;
     }
-}
+}
