@@ -23,6 +23,7 @@ public final class HeartbeatMonitor {
 
     private Estado estado = Estado.VIVA;     // só é criado quando chega o 1.º HB
     private long ultimoHbMs;
+    private long tempoMedioHbMs = Wire.PERIODO_HB_MS;
 
     public HeartbeatMonitor(String replicaId, long agoraMs, Consumer<String> log) {
         this(replicaId, agoraMs, Wire.SUSPEITA_MS, Wire.MORTA_MS, log);
@@ -36,10 +37,20 @@ public final class HeartbeatMonitor {
         this.log = log;
     }
 
-    /** Chegou um HB desta réplica: volta (ou fica) VIVA. */
+   /** Chegou um HB desta réplica: volta (ou fica) VIVA e atualiza o tempo de resposta estimado. */
     public synchronized void onHeartbeat(long agoraMs) {
+        long intervalo = Math.max(0, agoraMs - ultimoHbMs);
+        if (intervalo > 0) {
+            tempoMedioHbMs = (tempoMedioHbMs * 3 + intervalo) / 4;
+        }
         ultimoHbMs = agoraMs;
         mudarPara(Estado.VIVA);
+    }
+
+    /** Tempo de resposta estimado (ms) com base nos últimos HB e no silêncio atual. */
+    public synchronized long tempoRespostaMs(long agoraMs) {
+        long silencio = Math.max(0, agoraMs - ultimoHbMs);
+        return Math.max(tempoMedioHbMs, silencio);
     }
 
     /** Chamado periodicamente pela thread do monitor. Devolve o estado depois de aplicar os prazos. */

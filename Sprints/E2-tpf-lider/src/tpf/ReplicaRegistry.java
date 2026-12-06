@@ -139,4 +139,11 @@ public class ReplicaRegistry {
         }
         return Collections.unmodifiableList(lista);
     }
+    
+    /** Tempo de resposta estimado dos últimos HB (ms), para ordenar réplicas no FETCH. */
+    public synchronized long tempoRespostaMs(String id, long agoraMs) {
+        InfoReplica r = replicas.get(id);
+        return r == null ? Long.MAX_VALUE : r.monitor.tempoRespostaMs(agoraMs);
+    }
 }
+

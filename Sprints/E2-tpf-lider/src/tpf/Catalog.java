@@ -164,6 +164,12 @@ public class Catalog {
         return entradas.containsKey(chunkId);
     }
 
+    /** Informação imutável de um chunk específico, ou null se não existir. */
+    public synchronized Info obter(String chunkId) {
+        EntradaCatalogo e = entradas.get(chunkId);
+        return e == null ? null : info(e);
+    }
+
     /**
      * Acrescenta uma cópia de um chunk conhecido (INVENTARIO ou reparação).
      * Devolve true se a cópia ainda não estava no catálogo.

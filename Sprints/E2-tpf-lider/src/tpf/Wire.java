@@ -52,6 +52,9 @@ public final class Wire {
     // Falha 1: reserva de espaço desativada (-Dtpf.falha1=true)
     public static final boolean FALHA1_SEM_RESERVA   = Boolean.getBoolean("tpf.falha1");
 
+    // Falha 4: reconciliador conta só réplicas VIVA (-Dtpf.falha4=true)
+    public static final boolean FALHA4_SO_VIVA       = Boolean.getBoolean("tpf.falha4");
+
     private Wire() {}
 
     /**

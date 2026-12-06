@@ -52,6 +52,7 @@ public class EscritaReplicada {
     private final PubSubHub hub;
     private final RegistoLog registoLog;
     private final Map<String, Envio> envios = new HashMap<>();
+    private final Set<String> reparacoesEmCurso = new HashSet<>();
 
     private final ScheduledExecutorService rondas = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "rondas");
@@ -132,6 +133,7 @@ public class EscritaReplicada {
         // se chegou depois do fim da ronda, a reserva já foi libertada.
         if (envio.pendentes.remove(idAutenticado)) {
             registry.confirmarReserva(idAutenticado, envio.tamanho);
+            reparacoesEmCurso.remove(chunkId + ":" + idAutenticado);
         }
         try {
             boolean passouADuravel = catalog.confirmar(chunkId, idAutenticado);
@@ -143,6 +145,7 @@ public class EscritaReplicada {
             if (copias >= Wire.R && envio.store != null) {
                 terminar(envio);                           // já tem as R cópias: não é preciso esperar
             }
+            
         } catch (IOException e) {
             evento("ERRO", "catálogo: " + e.getMessage());
         }
@@ -180,6 +183,51 @@ public class EscritaReplicada {
         envio.pendentes.clear();
         envio.store = null;
     }
+
+
+    // --- COLAR AQUI OS 4 MÉTODOS (Pessoa C) ---
+
+    /**
+     * Envia um STORE de reparação para um destino já reservado em ReplicaRegistry.
+     * Regista o envio em 'envios' para o ACK seguir exatamente o mesmo caminho da E2-03.
+     */
+    public synchronized void enviarReparacao(Sealed s, String destino) {
+        String chunkId = s.chunkId();
+        long tamanho = s.ciphertext().length;
+
+        Base64.Encoder b64 = Base64.getEncoder();
+        String store = "STORE;" + chunkId + ";"
+                + b64.encodeToString(s.cabecalho().getBytes(StandardCharsets.UTF_8)) + ";"
+                + b64.encodeToString(s.ciphertext());
+
+        Envio envio = envios.computeIfAbsent(chunkId, id -> new Envio(id, tamanho, null));
+        envio.tentadas.add(destino);
+        envio.pendentes.add(destino);
+        reparacoesEmCurso.add(chunkId + ":" + destino);
+
+        hub.publish("tpf-r-" + destino, store);
+        rondas.schedule(() -> fimDaReparacao(chunkId, destino), Wire.ACK_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+    }
+
+    private synchronized void fimDaReparacao(String chunkId, String destino) {
+        reparacoesEmCurso.remove(chunkId + ":" + destino);
+        Envio envio = envios.get(chunkId);
+        if (envio != null && envio.pendentes.remove(destino)) {
+            registry.libertar(destino, envio.tamanho);
+        }
+    }
+
+    /** Réplicas que ainda têm um STORE pendente (em curso) para este chunk. */
+    public synchronized Set<String> pendentesDe(String chunkId) {
+        Envio envio = envios.get(chunkId);
+        return envio == null ? Set.of() : Set.copyOf(envio.pendentes);
+    }
+
+    /** Número de reparações em curso a aguardar ACK (para o /estado). */
+    public synchronized int reparacoesEmCurso() {
+        return reparacoesEmCurso.size();
+    }
+
 
     private void evento(String tipo, String detalhe) {
         System.out.println("[" + tipo + "] " + detalhe);
