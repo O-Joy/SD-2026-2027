@@ -120,6 +120,8 @@ public final class ReplicaService {
     private void iniciar() {
         System.out.println("Réplica " + id + ": quota " + quota + " bytes, usados " + usados
                 + " bytes, líder " + url);
+        // a quota não fica em nenhum ficheiro: este evento é o que o ArquivoCheck lê para a Ocupação
+        evento("INICIO", "quota=" + quota + " usados=" + usados);
         executor.execute(this::ligar);
         executor.scheduleAtFixedRate(this::enviarHeartbeat,
                 Wire.PERIODO_HB_MS, Wire.PERIODO_HB_MS, TimeUnit.MILLISECONDS);

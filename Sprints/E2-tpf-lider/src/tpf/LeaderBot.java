@@ -54,6 +54,15 @@ public class LeaderBot extends ListenerAdapter {
     private ScheduledFuture<?> selagemAgendada;          // selagem por tempo do chunk aberto
 
     public LeaderBot(byte[] masterKey, RegistoLog registoLog) throws IOException {
+        this(masterKey, registoLog, false);
+    }
+
+    /**
+     * @param recuperacaoTotal se true, o reconciliador só começa depois de recuperarTudo ter
+     *        reconstruído o catálogo (senão o onInventario mandava apagar tudo o que as réplicas têm,
+     *        porque o catálogo ainda está vazio)
+     */
+    public LeaderBot(byte[] masterKey, RegistoLog registoLog, boolean recuperacaoTotal) throws IOException {
         this.masterKey = masterKey;
         this.registoLog = registoLog;
         this.replicaRegistry = new ReplicaRegistry(this::eventoEstado);
@@ -91,11 +100,29 @@ public class LeaderBot extends ListenerAdapter {
                 desafios,
                 recovery
         );
-        this.reconciler.iniciar();
+        if (!recuperacaoTotal) {
+            this.reconciler.iniciar();
+        }
+    }
+
+    /** Recuperação total (Pessoa D): ver Recovery.recuperarTudo. */
+    public Recovery.ResultadoTotal recuperarTudo() throws IOException {
+        Recovery.ResultadoTotal r = recovery.recuperarTudo(reconciler, registoLog);
+        System.out.println("Recuperação total: " + (r.recuperou()
+                ? "manifesto v" + r.versao() + ", LSN " + r.lsnDe() + "-" + r.lsnAte() + ", " + r.registos()
+                + " registos" + (r.intervalosEmFalta().isEmpty() ? "" : ", em falta " + r.intervalosEmFalta())
+                : "nenhum manifesto válido")
+                + ". Próximo LSN: " + (registoLog.getUltimoLsn() + 1));
+        return r;
     }
 
     public static void main(String[] args) {
         try {
+            // 0. Recuperação total: o disco do líder foi perdido mas a master.key foi reposta.
+            //    Tem de ser decidido ANTES de carregarOuGerar (que criaria uma master.key nova).
+            boolean recuperacaoTotal = Files.exists(PASTA_LIDER.resolve("master.key"))
+                    && !Files.exists(PASTA_LIDER.resolve("catalogo.txt"));
+
             // 1. Carregar ou gerar master.key ANTES de ligar ao Discord.
             // Se existir e não tiver 32 bytes, lança exceção e recusa arrancar.
             byte[] masterKey = MasterKey.carregarOuGerar(PASTA_LIDER.resolve("master.key"));
@@ -110,7 +137,12 @@ public class LeaderBot extends ListenerAdapter {
 
             String token = Files.readString(PASTA_LIDER.resolve("token.txt")).trim();
 
-            LeaderBot bot = new LeaderBot(masterKey, registoLog);
+            LeaderBot bot = new LeaderBot(masterKey, registoLog, recuperacaoTotal);
+            if (recuperacaoTotal) {
+                // corre antes de ligar ao Discord: enquanto recupera, ninguém consegue registar
+                System.out.println("master.key sem catalogo.txt: recuperação total a partir das réplicas...");
+                bot.recuperarTudo();
+            }
 
             JDA jda = JDABuilder.createDefault(token)
                     .enableIntents(GatewayIntent.MESSAGE_CONTENT)
@@ -181,11 +213,7 @@ public class LeaderBot extends ListenerAdapter {
             case "ACK" -> escrita.onAck(idAutenticado, mensagem);
             case "DATA" -> recovery.onData(idAutenticado, mensagem);
             case "POSSE" -> reconciler.onPosse(idAutenticado, mensagem);
-            case "MANIFESTO" -> {
-                // Pessoa D: recolha de manifestos na recuperação total
-                System.out.println("[MANIFESTO] de " + idAutenticado + ": "
-                        + (mensagem.length() > 120 ? mensagem.substring(0, 120) + "..." : mensagem));
-            }
+            case "MANIFESTO" -> recovery.onManifesto(idAutenticado, mensagem);   // recuperação total
             default -> {
                 System.err.println("[tpf-lider] Mensagem desconhecida de " + idAutenticado + ": " + mensagem);
             }

@@ -224,20 +224,40 @@ public class Catalog {
     }
 
     // ---- manifesto: o catálogo completo em texto (é este texto que vai cifrado) ----
-    // 1.ª linha: "tpf-manifesto-v1"; depois uma linha por chunk, no formato do catalogo.txt.
+    // 1.ª linha: "tpf-manifesto-v1;<versao>"; depois uma linha por chunk, no formato do catalogo.txt.
+    // A versão vai DENTRO do texto cifrado: assim fica protegida pela tag GCM e uma réplica não
+    // consegue pegar num manifesto antigo (que autentica) e anunciá-lo com uma versão mais alta.
     private static final String CABECALHO_MANIFESTO = "tpf-manifesto-v1";
 
-    /** Serializa o catálogo completo (texto UTF-8, ainda por cifrar). */
-    public synchronized byte[] paraManifesto() {
-        StringBuilder sb = new StringBuilder(CABECALHO_MANIFESTO).append('\n');
+    /** Serializa o catálogo completo com a versão do manifesto (texto UTF-8, ainda por cifrar). */
+    public synchronized byte[] paraManifesto(long versao) {
+        StringBuilder sb = new StringBuilder(CABECALHO_MANIFESTO).append(';').append(versao).append('\n');
         for (EntradaCatalogo e : entradas.values()) sb.append(e.linha()).append('\n');
         return sb.toString().getBytes(StandardCharsets.UTF_8);
+    }
+
+    /**
+     * Versão escrita dentro de um manifesto já decifrado (1.ª linha "tpf-manifesto-v1;<versao>"),
+     * ou -1 se o cabeçalho não tiver versão ou estiver mal formado.
+     */
+    public static long versaoDoManifesto(byte[] texto) {
+        String s = new String(texto, StandardCharsets.UTF_8);
+        int fim = s.indexOf('\n');
+        String cab = (fim < 0 ? s : s.substring(0, fim)).trim();
+        String prefixo = CABECALHO_MANIFESTO + ";";
+        if (!cab.startsWith(prefixo)) return -1;
+        try {
+            return Long.parseLong(cab.substring(prefixo.length()));
+        } catch (NumberFormatException e) {
+            return -1;
+        }
     }
 
     /** Reconstrói o catálogo a partir de um manifesto já decifrado e reescreve catalogo.txt. */
     public synchronized void deManifesto(byte[] texto) throws IOException {
         String[] linhas = new String(texto, StandardCharsets.UTF_8).split("\n");
-        if (linhas.length == 0 || !linhas[0].trim().equals(CABECALHO_MANIFESTO)) {
+        String cab = linhas.length == 0 ? "" : linhas[0].trim();
+        if (!cab.equals(CABECALHO_MANIFESTO) && !cab.startsWith(CABECALHO_MANIFESTO + ";")) {
             throw new IOException("manifesto sem o cabeçalho " + CABECALHO_MANIFESTO);
         }
         Map<String, EntradaCatalogo> novas = new LinkedHashMap<>();

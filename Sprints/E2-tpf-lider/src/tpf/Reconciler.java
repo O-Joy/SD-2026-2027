@@ -306,17 +306,19 @@ public class Reconciler {
         }
         if (vivas.isEmpty()) return;                         // ninguém para o guardar: não gasta uma versão
 
+        // a versão nova é escolhida ANTES de cifrar, porque vai dentro do texto cifrado
+        long maiorAnunciada = 0;
+        for (long v : versoesAnunciadas.get().values()) maiorAnunciada = Math.max(maiorAnunciada, v);
+        long nova = Math.max(versao, maiorAnunciada) + 1;
+
         Sealed s;
         try {
-            s = ChunkCrypto.seal(masterKey, catalog.paraManifesto());
+            s = ChunkCrypto.seal(masterKey, catalog.paraManifesto(nova));
         } catch (GeneralSecurityException e) {
             erro("cifrar o manifesto", e);
             return;
         }
 
-        long maiorAnunciada = 0;
-        for (long v : versoesAnunciadas.get().values()) maiorAnunciada = Math.max(maiorAnunciada, v);
-        long nova = Math.max(versao, maiorAnunciada) + 1;
         try {
             gravarVersao(nova);
         } catch (IOException e) {
@@ -336,6 +338,18 @@ public class Reconciler {
 
     public synchronized long versaoManifesto() {
         return versao;
+    }
+
+    /**
+     * Recuperação total (Pessoa D): garante que a próxima versão publicada fica acima da versão
+     * mais alta recuperada. Persiste em manifesto-versao.txt e força uma publicação na próxima ronda.
+     */
+    public synchronized void garantirVersaoAcimaDe(long recuperada) throws IOException {
+        if (recuperada > versao) {
+            gravarVersao(recuperada);
+            versao = recuperada;
+        }
+        alteracoesPublicadas = -1;                           // o catálogo foi reconstruído: publicar já
     }
 
     // ------------------------------------------------------------------ inventário (Pessoa B)

@@ -55,6 +55,10 @@ public final class Wire {
     // Falha 4: reconciliador conta só réplicas VIVA (-Dtpf.falha4=true)
     public static final boolean FALHA4_SO_VIVA       = Boolean.getBoolean("tpf.falha4");
 
+    // Falha 5: recuperarTudo aceita o primeiro manifesto que autentica, em vez da versão mais alta
+    // (-Dtpf.falha5=true)
+    public static final boolean FALHA5_PRIMEIRO_MANIFESTO = Boolean.getBoolean("tpf.falha5");
+
     private Wire() {}
 
     /**
