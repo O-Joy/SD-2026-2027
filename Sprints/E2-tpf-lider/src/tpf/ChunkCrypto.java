@@ -41,14 +41,18 @@ public final class ChunkCrypto {
         byte[] salt = new byte[SALT_BYTES];
         byte[] nonce = new byte[NONCE_BYTES];
         RANDOM.nextBytes(salt);
-        RANDOM.nextBytes(nonce);
+        if (!Wire.FALHA6_NONCE_ZERO) {                     // Falha 6: o nonce fica a zeros
+            RANDOM.nextBytes(nonce);
+        }
 
         Cipher c = Cipher.getInstance("AES/GCM/NoPadding");
         c.init(Cipher.ENCRYPT_MODE, new SecretKeySpec(dek(mk, salt), "AES"), new GCMParameterSpec(TAG_BITS, nonce));
         c.updateAAD(aad(KEY_VERSION, salt, nonce));
         byte[] ct = c.doFinal(texto);                      // inclui a tag nos últimos 16 bytes
 
-        return new Sealed(sha256Hex(ct), KEY_VERSION, salt, nonce, ct);
+        // Falha 2: chunkId sobre o texto em claro (as réplicas recusam o STORE e o open falha no hash)
+        String chunkId = Wire.FALHA2_CHUNKID_CLARO ? sha256Hex(texto) : sha256Hex(ct);
+        return new Sealed(chunkId, KEY_VERSION, salt, nonce, ct);
     }
 
     /**
@@ -96,4 +100,4 @@ public final class ChunkCrypto {
     static String sha256Hex(byte[] dados) throws GeneralSecurityException {
         return HexFormat.of().formatHex(MessageDigest.getInstance("SHA-256").digest(dados));
     }
-}
+}

@@ -330,6 +330,19 @@ public class PubSubHub extends WebSocketServer {
             return;
         }
 
+        // Sprint 4: nas respostas que trazem <replica> (DATA, INVENTARIO, POSSE), esse campo tem de
+        // ser o id autenticado da ligação. Se não for, a resposta é descartada e fica registado ERRO.
+        // (HB e ACK continuam a ser verificados no líder, como na E2-03, para manter ACK-REJEITADO.)
+        String tipo = Wire.tipo(payload);
+        if (tipo.equals("DATA") || tipo.equals("INVENTARIO") || tipo.equals("POSSE")) {
+            String[] campos = payload.split(";", 3);
+            if (campos.length < 2 || !campos[1].equals(info.replicaId)) {
+                registarErro(tipo + " com replica=" + (campos.length < 2 ? "?" : campos[1])
+                        + " na ligação de " + info.replicaId + ": descartado");
+                return;
+            }
+        }
+
         // Entrega ao líder em processo juntamente com o id autenticado da ligação
         if (handlerLider != null) {
             handlerLider.accept(info.replicaId, payload);
@@ -433,4 +446,4 @@ public class PubSubHub extends WebSocketServer {
             System.err.println("Falha ao escrever ERRO em eventos-lider.txt: " + e.getMessage());
         }
     }
-}
+}
